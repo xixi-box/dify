@@ -101,12 +101,21 @@ class HuaweiCloudVector(BaseVector):
             self._client.delete(index=self._collection_name, id=id)
 
     @override
-    def delete_by_metadata_field(self, key: str, value: str):
-        query_str = {"query": {"match": {f"metadata.{key}": f"{value}"}}}
-        results = self._client.search(index=self._collection_name, body=query_str)
-        ids = [hit["_id"] for hit in results["hits"]["hits"]]
-        if ids:
-            self.delete_by_ids(ids)
+    def delete_by_metadata_field(self, key: str, value: str) -> None:
+        """Delete all matches for a metadata ID in the existing collection and refresh it.
+
+        Backend errors propagate to the caller.
+        """
+        field = f"{Field.METADATA_KEY}.{key}"
+        # Explicit keyword fields (such as doc_id) and dynamic string fields store
+        # the complete ID at different paths.
+        query = {
+            "bool": {
+                "should": [{"term": {field: value}}, {"term": {f"{field}.keyword": value}}],
+                "minimum_should_match": 1,
+            }
+        }
+        self._client.delete_by_query(index=self._collection_name, query=query, refresh=True)
 
     @override
     def delete(self):

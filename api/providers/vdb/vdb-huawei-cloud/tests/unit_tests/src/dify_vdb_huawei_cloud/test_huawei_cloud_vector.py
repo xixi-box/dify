@@ -2,12 +2,17 @@ import importlib
 import json
 import sys
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import pytest
+from elasticsearch import Elasticsearch
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
+from urllib3 import HTTPConnectionPool, HTTPResponse
 
+from core.rag.datasource.vdb.vector_factory import Vector
 from core.rag.datasource.vdb.vector_integration_test_support import FakeModule
 from core.rag.models.document import Document
 from models.dataset import Dataset
@@ -97,18 +102,107 @@ def test_crud_methods(huawei_module: ModuleType) -> None:
     vector.delete_by_ids(["id-1"])
     vector._client.delete.assert_called_once_with(index="collection", id="id-1")
 
-    vector._client.search.return_value = {"hits": {"hits": [{"_id": "id-1"}]}}
-    vector.delete_by_ids = MagicMock()
-    vector.delete_by_metadata_field("doc_id", "x")
-    vector.delete_by_ids.assert_called_once_with(["id-1"])
-
-    vector.delete_by_ids.reset_mock()
-    vector._client.search.return_value = {"hits": {"hits": list[dict[str, object]]()}}
-    vector.delete_by_metadata_field("doc_id", "x")
-    vector.delete_by_ids.assert_not_called()
-
     vector.delete()
     vector._client.indices.delete.assert_called_once_with(index="collection")
+
+
+@pytest.mark.parametrize("field", ["annotation_id", "app_id", "doc_id"])
+def test_metadata_deletion_preserves_other_annotations(field: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dify_vdb_huawei_cloud import huawei_cloud_vector
+
+    target_annotation = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+    other_annotation = "7c0e2f3a-1111-4b2d-8f00-0123456789ab"
+    target_app = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    other_app = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    target_ids = [target_annotation]
+    if field == "app_id":
+        target_ids.extend(f"{i:08x}-bbfd-4b2d-9b5d-ab8dfbbd4bed" for i in range(11))
+    documents = [
+        Document(
+            page_content="question",
+            metadata={
+                "annotation_id": doc_id,
+                "app_id": other_app if doc_id == other_annotation else target_app,
+                "doc_id": doc_id,
+            },
+        )
+        for doc_id in [*target_ids, other_annotation]
+    ]
+    indexed: dict[str, dict[str, Any]] = {}
+
+    def matches(query: dict[str, Any], document: dict[str, Any]) -> bool:
+        if "bool" in query:
+            return any(matches(clause, document) for clause in query["bool"]["should"])
+
+        (operator,) = query
+        ((path, value),) = query[operator].items()
+        _, name, *subfield = path.split(".")
+        stored = document["metadata"].get(name)
+        if stored is None:
+            return False
+        # doc_id is a keyword. Legacy annotation_id and app_id fields are
+        # analyzed text with a keyword subfield.
+        if subfield:
+            return name != "doc_id" and stored == value
+        if name == "doc_id":
+            return stored == value
+        tokens = set(stored.lower().split("-"))
+        if operator == "match":
+            return bool(tokens.intersection(value.lower().split("-")))
+        assert operator == "term"
+        return value in tokens
+
+    def request(
+        _pool: HTTPConnectionPool, method: str, url: str, *, body: bytes | None, **_kwargs: Any
+    ) -> HTTPResponse:
+        _, collection, endpoint, *doc_path = urlsplit(url).path.split("/")
+        assert collection == "annotations"
+        payload = json.loads(body) if body else {}
+        response: dict[str, Any] = {}
+        status = 200
+        if endpoint == "_doc":
+            (doc_id,) = doc_path
+            if method == "PUT":
+                indexed[doc_id] = payload
+            elif method == "DELETE":
+                del indexed[doc_id]
+            else:
+                assert method == "HEAD"
+                status = 200 if doc_id in indexed else 404
+        elif endpoint in ("_search", "_delete_by_query"):
+            matched = [doc_id for doc_id, document in indexed.items() if matches(payload["query"], document)]
+            if endpoint == "_search":
+                response = {"hits": {"hits": [{"_id": doc_id} for doc_id in matched[: payload.get("size", 10)]]}}
+            else:
+                for doc_id in matched:
+                    del indexed[doc_id]
+                response = {"deleted": len(matched), "failures": [], "timed_out": False}
+        else:
+            assert endpoint == "_refresh"
+        return HTTPResponse(
+            body=json.dumps(response).encode() if method != "HEAD" else None,
+            status=status,
+            headers={"Content-Type": "application/json", "X-Elastic-Product": "Elasticsearch"},
+        )
+
+    monkeypatch.setattr(HTTPConnectionPool, "urlopen", request)
+    monkeypatch.setattr(huawei_cloud_vector, "Elasticsearch", Elasticsearch)
+    monkeypatch.setattr(huawei_cloud_vector.dify_config, "HUAWEI_CLOUD_HOSTS", "http://localhost:9200")
+    dataset = Dataset(id=target_app)
+    dataset.index_struct = json.dumps({"type": "huawei_cloud", "vector_store": {"class_prefix": "annotations"}})
+    with Session() as session:
+        vector = Vector(dataset, attributes=["doc_id", "annotation_id", "app_id"], session=session)
+        vector._vector_processor.add_texts(documents, [[0.1]] * len(documents))
+
+        value = target_app if field == "app_id" else target_annotation
+        vector.delete_by_metadata_field(field, value)
+
+        assert vector.text_exists(other_annotation), "Unrelated annotation was deleted"
+        remaining_targets = [doc_id for doc_id in target_ids if vector.text_exists(doc_id)]
+        assert len(remaining_targets) == 0, "Matching annotations were left behind"
+
+        vector.delete_by_metadata_field(field, value)
+        assert vector.text_exists(other_annotation)
 
 
 def test_search_by_vector_and_full_text(huawei_module: ModuleType) -> None:
