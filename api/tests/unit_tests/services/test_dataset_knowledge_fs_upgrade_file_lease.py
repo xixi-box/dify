@@ -1,26 +1,31 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import patch
+from uuid import uuid4
 
+import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
 from extensions.storage.storage_type import StorageType
+from graphon.file import FileTransferMethod, FileType
 from libs.datetime_utils import naive_utc_now
 from models.dataset import Document
-from models.enums import CreatorUserRole, DataSourceType, DocumentCreatedFrom, IndexingStatus
+from models.enums import ConversationFromSource, CreatorUserRole, DataSourceType, DocumentCreatedFrom, IndexingStatus
 from models.knowledge_fs import (
     KnowledgeFSUpgradeFileLease,
     KnowledgeFSUpgradeFileLeaseStatus,
     KnowledgeFSUpgradeJob,
 )
-from models.model import UploadFile
+from models.model import Message, MessageFile, UploadFile
 from services.dataset_knowledge_fs_upgrade_file_lease import (
     active_upgrade_file_ids,
     cleanup_deferred_upgrade_files,
     release_upgrade_file_lease,
     reserve_upgrade_file_cleanup,
 )
+from tasks.clean_document_task import _delete_document_rows_and_unreferenced_files
 
 _TENANT_ID = "00000000-0000-0000-0000-000000000001"
 _ACCOUNT_ID = "00000000-0000-0000-0000-000000000002"
@@ -164,6 +169,7 @@ def test_last_lease_release_deletes_deferred_orphan_file(
                 )
                 is True
             )
+            storage.delete.assert_not_called()
 
     storage.delete.assert_called_once_with(upload_file.key)
     with sqlite_session_factory() as session:
@@ -293,3 +299,99 @@ def test_expired_lease_sweeper_deletes_deferred_orphan_file(
         persisted_lease = session.get(KnowledgeFSUpgradeFileLease, lease.id)
         assert persisted_lease is not None
         assert persisted_lease.status is KnowledgeFSUpgradeFileLeaseStatus.EXPIRED
+
+
+@pytest.mark.parametrize("lease_ends_by", ["release", "expiry"])
+def test_deferred_cleanup_keeps_chat_attachment(
+    sqlite_session_factory: sessionmaker[Session], lease_ends_by: str
+) -> None:
+    now = naive_utc_now()
+    expires_at = now + timedelta(minutes=5)
+    job = KnowledgeFSUpgradeJob(
+        tenant_id=_TENANT_ID,
+        old_dataset_id=_DATASET_ID,
+        requested_by_account_id=_ACCOUNT_ID,
+        owner_account_id=_ACCOUNT_ID,
+        idempotency_key="upgrade-shared-chat-file",
+        snapshot_at=now,
+        config_snapshot={},
+        permission_snapshot={},
+        app_binding_snapshot=[],
+        tag_ids_snapshot=[],
+    )
+    upload_file = UploadFile(
+        tenant_id=_TENANT_ID,
+        storage_type=StorageType.LOCAL,
+        key=f"upload_files/{_TENANT_ID}/chat.txt",
+        name="chat.txt",
+        size=10,
+        extension="txt",
+        mime_type="text/plain",
+        created_by_role=CreatorUserRole.ACCOUNT,
+        created_by=_ACCOUNT_ID,
+        created_at=now,
+        used=True,
+    )
+    message = Message(
+        app_id=str(uuid4()),
+        conversation_id=str(uuid4()),
+        _inputs={},
+        query="Summarize the attachment",
+        message={},
+        answer="Summary",
+        message_unit_price=Decimal(0),
+        answer_unit_price=Decimal(0),
+        currency="USD",
+        from_source=ConversationFromSource.CONSOLE,
+        from_account_id=_ACCOUNT_ID,
+    )
+    with sqlite_session_factory.begin() as session:
+        session.add_all([job, upload_file, message])
+        session.flush()
+        attachment = MessageFile(
+            message_id=message.id,
+            type=FileType.DOCUMENT,
+            transfer_method=FileTransferMethod.LOCAL_FILE,
+            created_by_role=CreatorUserRole.ACCOUNT,
+            created_by=_ACCOUNT_ID,
+            upload_file_id=upload_file.id,
+        )
+        document = Document(
+            tenant_id=_TENANT_ID,
+            dataset_id=_DATASET_ID,
+            position=1,
+            data_source_type=DataSourceType.UPLOAD_FILE,
+            data_source_info=f'{{"upload_file_id":"{upload_file.id}"}}',
+            batch="shared-chat-file",
+            name=upload_file.name,
+            created_from=DocumentCreatedFrom.WEB,
+            created_by=_ACCOUNT_ID,
+            indexing_status=IndexingStatus.COMPLETED,
+        )
+        lease = KnowledgeFSUpgradeFileLease(job_id=job.id, old_upload_file_id=upload_file.id, expires_at=expires_at)
+        session.add_all([attachment, document, lease])
+
+    _delete_document_rows_and_unreferenced_files(
+        tenant_id=_TENANT_ID,
+        dataset_id=_DATASET_ID,
+        document_ids=[document.id],
+        file_ids=[],
+    )
+    with sqlite_session_factory() as session:
+        assert session.get(Document, document.id) is None
+        persisted_lease = session.get(KnowledgeFSUpgradeFileLease, lease.id)
+        assert persisted_lease is not None
+        assert persisted_lease.cleanup_requested_at is not None
+
+    with patch("services.dataset_knowledge_fs_upgrade_file_lease.storage") as storage:
+        if lease_ends_by == "release":
+            with sqlite_session_factory.begin() as session:
+                release_upgrade_file_lease(session, job_id=job.id, upload_file_id=upload_file.id, now=now)
+        else:
+            cleanup_deferred_upgrade_files(sqlite_session_factory, now=expires_at)
+
+    with sqlite_session_factory() as session:
+        persisted_attachment = session.get(MessageFile, attachment.id)
+        assert persisted_attachment is not None
+        assert session.get(UploadFile, persisted_attachment.upload_file_id) is not None
+    storage.delete.assert_not_called()

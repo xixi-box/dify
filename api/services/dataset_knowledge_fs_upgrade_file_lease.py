@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
 from datetime import datetime
-from json import JSONDecodeError
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
+from core.db.session_factory import sessionmaker_for
 from extensions.ext_storage import storage
 from libs.datetime_utils import naive_utc_now
-from models.dataset import Document
 from models.knowledge_fs import KnowledgeFSUpgradeFileLease, KnowledgeFSUpgradeFileLeaseStatus
 from models.model import UploadFile
+from repositories.file.upload_file_repository import UploadFileRepository
+from services.file_adapters import build_upload_file_reclaimer
 
 
 def active_upgrade_file_ids(
@@ -75,7 +75,12 @@ def release_upgrade_file_lease(
     upload_file_id: str,
     now: datetime | None = None,
 ) -> bool:
-    """Release one lease and fulfill deferred cleanup after the last protection ends."""
+    """Release one lease in the caller's transaction.
+
+    A pending upload is eligible for reclamation once no active lease protects
+    it. Return whether upload deletion was staged. A rollback preserves the
+    lease and upload, and the expiry sweep can revisit a retained upload.
+    """
 
     released_at = now or naive_utc_now()
     leases = list(
@@ -94,14 +99,15 @@ def release_upgrade_file_lease(
     still_protected = any(
         lease.status == KnowledgeFSUpgradeFileLeaseStatus.ACTIVE and lease.expires_at > released_at for lease in leases
     )
-    if not cleanup_requested or still_protected or _legacy_document_references_file(session, upload_file_id):
+    if not cleanup_requested or still_protected:
         return False
-    upload_file = session.get(UploadFile, upload_file_id)
-    if upload_file is None:
-        return False
-    storage.delete(upload_file.key)
-    session.delete(upload_file)
-    return True
+    # Let the upgrade checkpoint commit if an owner is busy. The request stays
+    # pending so the sweep can retry the ownership check.
+    deleted = _reclaim_deferred_upload(session, upload_file_id, scan_full_chat_history=False, retry_on_contention=False)
+    if deleted:
+        for lease in leases:
+            lease.cleanup_requested_at = None
+    return deleted
 
 
 def cleanup_deferred_upgrade_files(
@@ -110,7 +116,12 @@ def cleanup_deferred_upgrade_files(
     limit: int = 100,
     now: datetime | None = None,
 ) -> int:
-    """Retry bounded cleanup requests after abandoned migration leases expire."""
+    """Process up to `limit` pending uploads whose protection has ended.
+
+    Each candidate is rechecked under lease locks. Commit expiry and clear the
+    request after an ownership check. Count deleted upload rows and delete
+    their blobs after commit. A failed transaction leaves its request pending.
+    """
 
     cleanup_at = now or naive_utc_now()
     with session_maker() as session:
@@ -146,43 +157,53 @@ def cleanup_deferred_upgrade_files(
             for lease in leases:
                 if lease.status == KnowledgeFSUpgradeFileLeaseStatus.ACTIVE and lease.expires_at <= cleanup_at:
                     lease.status = KnowledgeFSUpgradeFileLeaseStatus.EXPIRED
-            if any(
+            still_protected = any(
                 lease.status == KnowledgeFSUpgradeFileLeaseStatus.ACTIVE and lease.expires_at > cleanup_at
                 for lease in leases
-            ):
-                continue
-            if _legacy_document_references_file(session, upload_file_id):
+            )
+            if not still_protected and any(lease.cleanup_requested_at is not None for lease in leases):
+                cleaned += int(
+                    _reclaim_deferred_upload(
+                        session, upload_file_id, scan_full_chat_history=True, retry_on_contention=True
+                    )
+                )
                 for lease in leases:
                     lease.cleanup_requested_at = None
-                continue
-            upload_file = session.get(UploadFile, upload_file_id)
-            if upload_file is None:
-                for lease in leases:
-                    lease.cleanup_requested_at = None
-                continue
-            storage.delete(upload_file.key)
-            session.delete(upload_file)
-            cleaned += 1
     return cleaned
 
 
-def _legacy_document_references_file(session: Session, upload_file_id: str) -> bool:
-    candidates = session.scalars(
-        sa.select(Document.data_source_info).where(
-            Document.data_source_type == "upload_file",
-            Document.data_source_info.contains(upload_file_id),
+def _reclaim_deferred_upload(
+    session: Session,
+    upload_file_id: str,
+    *,
+    scan_full_chat_history: bool,
+    retry_on_contention: bool,
+) -> bool:
+    """Stage orphan deletion in the transaction holding the candidate's lease locks.
+
+    Resolve the owner scope from the persisted upload. Return false for missing
+    or retained uploads. The shared reclaimer locks the upload, checks its
+    owners, and only deletes its blob after commit.
+    """
+
+    tenant_id = session.scalar(sa.select(UploadFile.tenant_id).where(UploadFile.id == upload_file_id))
+    if tenant_id is None:
+        return False
+    session_maker = sessionmaker_for(session)
+    reclaimer = build_upload_file_reclaimer(
+        session_factory=session_maker,
+        files=UploadFileRepository(session_factory=session_maker),
+        scan_full_chat_history=scan_full_chat_history,
+    )
+    return bool(
+        reclaimer.delete_unreferenced_files_in_session(
+            session,
+            tenant_id=tenant_id,
+            file_ids=[upload_file_id],
+            delete_blob=storage.delete,
+            retry_on_contention=retry_on_contention,
         )
     )
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            payload = json.loads(candidate)
-        except (JSONDecodeError, TypeError):
-            continue
-        if isinstance(payload, dict) and str(payload.get("upload_file_id") or "") == upload_file_id:
-            return True
-    return False
 
 
 __all__ = [
