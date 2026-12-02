@@ -619,9 +619,10 @@ services:
   # for shellctl, and it can reach agent_backend directly) and
   # `local_sandbox_proxy_network` (so its egress is forced through
   # agent_ssrf_proxy).
-  # All non-agent_backend/localhost traffic goes through the Squid forward proxy
-  # on port 3128, which only allows agent_backend /agent-stub/ and the Dify API
-  # /files/* endpoints (see ssrf_proxy/squid-agent.conf.template).
+  # The Squid forward proxy on port 3128 allows public HTTP(S) egress subject to
+  # its port restrictions. It denies private destinations by default, with
+  # exceptions for agent_backend /agent-stub/*, Dify API /files/*, and the
+  # configured private allowlist (see ssrf_proxy/squid-agent.conf.template).
   local_sandbox:
     image: langgenius/dify-agent-local-sandbox:1.20.0
     command: ["shellctl", "serve", "--listen", "0.0.0.0:5004", "--require-auth-token"]

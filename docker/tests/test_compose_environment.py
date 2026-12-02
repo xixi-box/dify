@@ -1230,6 +1230,27 @@ class ComposeEnvironmentTests(unittest.TestCase):
         for name in ("web", "plugin_daemon", "nginx", "db_postgres", "agent_backend"):
             self.assertNotIn("PASSWORD_PEPPER", services[name]["environment"], name)
 
+    def test_local_sandbox_proxy_comment_describes_egress(self):
+        services = self.render()
+        sandbox_env = services["local_sandbox"]["environment"]
+        self.assertEqual(sandbox_env["HTTP_PROXY"], "http://agent_ssrf_proxy:3128")
+        self.assertEqual(sandbox_env["HTTPS_PROXY"], sandbox_env["HTTP_PROXY"])
+        agent_proxy_template = next(
+            volume["source"]
+            for volume in services["agent_ssrf_proxy"]["volumes"]
+            if volume["target"] == "/etc/squid/squid.conf.template"
+        )
+        policy = (DOCKER_DIR / Path(agent_proxy_template).relative_to(self.project)).read_text()
+        self.assertTrue(policy.rstrip().endswith("http_access deny to_private_networks\nhttp_access allow all"))
+
+        compose = (self.project / "docker-compose.yaml").read_text()
+        comment = re.search(r"(?m)((?:^  # .*\n)+)^  local_sandbox:$", compose)
+        self.assertIsNotNone(comment)
+        self.assertIn("allows public HTTP(S) egress", comment[1])
+        self.assertIn("configured private allowlist", comment[1])
+        self.assertIn("agent_backend /agent-stub/", comment[1])
+        self.assertIn("Dify API /files/", comment[1])
+
     def test_generated_compose_matches_template(self):
         self.assertTrue(
             (DOCKER_DIR / "docker-compose.yaml")
